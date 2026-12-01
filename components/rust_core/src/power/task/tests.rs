@@ -103,7 +103,10 @@ impl Env for Fake {
         self.sensors[i as usize]
     }
     fn fan_update(&mut self, chip: f32, vr: f32, idle: bool) {
-        self.rec(format!("fan {chip} {vr}{}", if idle { " idle" } else { "" }));
+        self.rec(format!(
+            "fan {chip} {vr}{}",
+            if idle { " idle" } else { "" }
+        ));
     }
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16 {
         match what {
@@ -466,7 +469,10 @@ fn fans_idle_only_while_the_chain_is_off() {
     f.request = Some(Request::Pause);
     assert!(!fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"));
     f.parked = true;
-    assert!(fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"), "paused");
+    assert!(
+        fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"),
+        "paused"
+    );
 
     // resumed: the configured fan mode again
     f.request = Some(Request::Resume);
@@ -476,5 +482,8 @@ fn fans_idle_only_while_the_chain_is_off() {
 
     // shut down (the chain off until the restart)
     f.shutdown = true;
-    assert!(fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"), "shutdown");
+    assert!(
+        fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"),
+        "shutdown"
+    );
 }
