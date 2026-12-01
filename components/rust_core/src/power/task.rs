@@ -61,7 +61,9 @@ pub trait Env {
     fn set_board_error(&mut self, error: c_int, status: u32);
     fn num_temp_sensors(&mut self) -> c_int;
     fn temperature(&mut self, i: c_int) -> f32;
-    fn fan_update(&mut self, chip_temp_max: f32, vr_temp: f32);
+    /// `idle`: the ASIC chain is off (paused or shut down), the fans may
+    /// slow down to what the board temperature needs.
+    fn fan_update(&mut self, chip_temp_max: f32, vr_temp: f32, idle: bool);
     /// `what` as `fan_control_get()`: 0 RPM, 1 %, 2 overheated, 3 threshold
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16;
     fn influx_pwr(&mut self, v: [f32; 6]);
@@ -384,7 +386,9 @@ impl PowerTask {
         let vr_temp = load(&self.out.vr_temp);
         env.influx_temperature(chip_temp_max, vr_temp);
 
-        env.fan_update(chip_temp_max, vr_temp);
+        // the chain is off while paused or shut down: let the fans idle
+        let idle = !powered || env.is_shutdown();
+        env.fan_update(chip_temp_max, vr_temp, idle);
 
         let over = [env.fan_get(0, 2) != 0, env.fan_get(1, 2) != 0];
         if over[0] || over[1] {

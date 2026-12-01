@@ -102,8 +102,11 @@ impl Env for Fake {
     fn temperature(&mut self, i: c_int) -> f32 {
         self.sensors[i as usize]
     }
-    fn fan_update(&mut self, chip: f32, vr: f32) {
-        self.rec(format!("fan {chip} {vr}"));
+    fn fan_update(&mut self, chip: f32, vr: f32, idle: bool) {
+        self.rec(format!(
+            "fan {chip} {vr}{}",
+            if idle { " idle" } else { "" }
+        ));
     }
     fn fan_get(&mut self, ch: c_int, what: c_int) -> u16 {
         match what {
@@ -340,6 +343,11 @@ fn pause_waits_for_the_parked_tasks() {
         .iter()
         .any(|s| s.starts_with("voltage") || s.starts_with("error") || s == "chip temps"));
     assert!(l.iter().any(|s| s.starts_with("fan ")));
+    // the chain is off: the fans idle
+    assert!(l
+        .iter()
+        .filter(|s| s.starts_with("fan "))
+        .all(|s| s.ends_with(" idle")));
     assert!(l.iter().any(|s| s.starts_with("influx pwr")));
     // a second pause changes nothing
     f.request = Some(Request::Pause);
@@ -444,4 +452,38 @@ fn a_lower_voltage_waits_for_the_frequency_ramp() {
     let v = l.iter().position(|s| s == "voltage 1.1").unwrap();
     let fr = l.iter().position(|s| s == "frequency 650").unwrap();
     assert!(v < fr);
+}
+
+#[test]
+fn fans_idle_only_while_the_chain_is_off() {
+    let fan = |l: &[String]| l.iter().find(|s| s.starts_with("fan ")).cloned().unwrap();
+    let t = PowerTask::new(false);
+    let mut f = running();
+    f.parked = true;
+    f.resume_ok = true;
+    t.cycle(&mut f);
+    assert!(!fan(&f.take()).ends_with(" idle"), "mining");
+
+    // pausing: the chain is still on until the tasks are parked
+    f.parked = false;
+    f.request = Some(Request::Pause);
+    assert!(!fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"));
+    f.parked = true;
+    assert!(
+        fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"),
+        "paused"
+    );
+
+    // resumed: the configured fan mode again
+    f.request = Some(Request::Resume);
+    let l = cycles(&t, &mut f, 1, PAUSE_MIN_US);
+    assert!(l.contains(&"gate open".to_string()));
+    assert!(!fan(&l).ends_with(" idle"), "resumed");
+
+    // shut down (the chain off until the restart)
+    f.shutdown = true;
+    assert!(
+        fan(&cycles(&t, &mut f, 1, 2_000_000)).ends_with(" idle"),
+        "shutdown"
+    );
 }
