@@ -70,7 +70,7 @@ impl Pid {
             pid.kd /= ratio;
             pid.sample_time = sample_ms as f32;
         }
-        pid.out_min = 15.0;
+        pid.out_min = PID_MIN_OUTPUT;
         pid.out_max = 100.0;
         // SetMode(AUTOMATIC)
         pid.initialize(0.0);
@@ -82,6 +82,20 @@ impl Pid {
         pid.reverse = true;
         pid.initialize(0.0);
         pid
+    }
+
+    /// `SetOutputLimits()`: the output and the integral clamped to the new
+    /// range.
+    pub fn set_output_limits(&mut self, min: f32, max: f32) {
+        if min >= max {
+            return;
+        }
+        self.out_min = min;
+        self.out_max = max;
+        if self.in_auto {
+            self.output = self.output.clamp(min, max);
+            self.output_sum = self.output_sum.clamp(min, max);
+        }
     }
 
     fn initialize(&mut self, input: f32) {
@@ -181,7 +195,15 @@ struct State {
     rpm: [u16; MAX_FANS],
     perc: [u16; MAX_FANS],
     overheated: [bool; MAX_FANS],
+    /// the ASIC chain is off (paused or shut down)
+    idle: bool,
 }
+
+/// The PID's lowest output while mining (%).
+pub const PID_MIN_OUTPUT: f32 = 15.0;
+/// The PID's lowest output while the chain is off (%): the fans may stop
+/// when the board is cool.
+pub const PID_MIN_OUTPUT_IDLE: f32 = 0.0;
 
 pub struct FanController {
     channels: usize,
@@ -257,6 +279,36 @@ impl FanController {
         });
     }
 
+    /// The ASIC chain is off (mining paused or shut down) or on again.
+    ///
+    /// While idle every channel runs the PID towards its target temperature
+    /// whatever its mode (a linked channel still follows channel 0), with
+    /// `PID_MIN_OUTPUT_IDLE` as the lowest output: a manual 100 % or the
+    /// mining minimum of 15 % would keep the fans loud for nothing. The
+    /// board sensors are still read, so the fans speed up when it warms up;
+    /// the overheat check and the NaN fallback (100 %) stay as they are.
+    pub fn set_idle(&self, idle: bool) {
+        self.with(|s| {
+            if s.idle == idle {
+                return;
+            }
+            s.idle = idle;
+            let min = if idle {
+                PID_MIN_OUTPUT_IDLE
+            } else {
+                PID_MIN_OUTPUT
+            };
+            for pid in s.pid.iter_mut().flatten() {
+                pid.set_output_limits(min, 100.0);
+            }
+            log!(Info, TAG, "idle mode {}", if idle { "on" } else { "off" });
+        });
+    }
+
+    pub fn idle(&self) -> bool {
+        self.with(|s| s.idle)
+    }
+
     /// One control cycle: reads the RPMs, runs the PIDs, drives the fans.
     pub fn update(&self, fans: &mut impl Fans, chip_temp_max: f32, vr_temp: f32) {
         let channels = self.channels;
@@ -288,7 +340,8 @@ impl FanController {
                     fans.set_speed(ch, s.perc[ch] as f32 / 100.0);
                     continue;
                 }
-                s.perc[ch] = match c.mode {
+                let mode = if s.idle { MODE_PID } else { c.mode };
+                s.perc[ch] = match mode {
                     MODE_MANUAL => c.manual_speed,
                     MODE_PID => s.pid[ch].map_or(100, |p| p.output.round() as u16),
                     m => {
@@ -369,5 +422,87 @@ mod tests {
         assert!(fc.overheated(0));
         assert_eq!(fc.rpm(1), 1001);
         assert_eq!(fc.rpm(2), 0);
+    }
+
+    fn manual(speed: u16) -> ChannelConfig {
+        ChannelConfig {
+            mode: MODE_MANUAL,
+            manual_speed: speed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn idle_lets_a_cool_board_stop_the_fans() {
+        // manual 100 % on both channels, the board well below the target
+        let fc = FanController::new(2, 2000, [manual(100), manual(100)], false);
+        let mut f = F { set: vec![] };
+        fc.update(&mut f, 35.0, 30.0);
+        assert_eq!((fc.speed_perc(0), fc.speed_perc(1)), (100, 100));
+
+        fc.set_idle(true);
+        assert!(fc.idle());
+        fc.update(&mut f, 35.0, 30.0);
+        assert_eq!((fc.speed_perc(0), fc.speed_perc(1)), (0, 0));
+        assert_eq!(f.set.last(), Some(&(1, 0.0)));
+
+        // mining again: the configured mode
+        fc.set_idle(false);
+        fc.update(&mut f, 35.0, 30.0);
+        assert_eq!((fc.speed_perc(0), fc.speed_perc(1)), (100, 100));
+    }
+
+    #[test]
+    fn pid_floor_is_lowered_only_while_idle() {
+        let pid = ChannelConfig {
+            mode: MODE_PID,
+            ..Default::default()
+        };
+        let fc = FanController::new(1, 2000, [pid, pid], false);
+        let mut f = F { set: vec![] };
+        for _ in 0..5 {
+            fc.update(&mut f, 30.0, 30.0);
+        }
+        assert_eq!(fc.speed_perc(0), PID_MIN_OUTPUT as u16);
+        fc.set_idle(true);
+        fc.update(&mut f, 30.0, 30.0);
+        assert_eq!(fc.speed_perc(0), 0);
+        fc.set_idle(false);
+        fc.update(&mut f, 30.0, 30.0);
+        assert_eq!(fc.speed_perc(0), PID_MIN_OUTPUT as u16);
+    }
+
+    #[test]
+    fn idle_still_cools_a_warm_board_and_detects_overheat() {
+        let fc = FanController::new(2, 2000, [manual(100), manual(100)], false);
+        let mut f = F { set: vec![] };
+        fc.set_idle(true);
+        // above the 60 °C target: the PID spins the fans up
+        for _ in 0..5 {
+            fc.update(&mut f, 66.0, 30.0);
+        }
+        assert!(fc.speed_perc(0) > 0);
+        // over the 70 °C threshold: 100 % and the flag, as when mining
+        fc.update(&mut f, 75.0, 30.0);
+        assert_eq!(fc.speed_perc(0), 100);
+        assert!(fc.overheated(0));
+        // a missing reading still means 100 %
+        fc.update(&mut f, f32::NAN, 30.0);
+        assert_eq!(fc.speed_perc(0), 100);
+    }
+
+    #[test]
+    fn a_linked_channel_follows_channel_0_while_idle() {
+        let pid = ChannelConfig {
+            mode: MODE_PID,
+            ..Default::default()
+        };
+        // channel 1 linked (the default)
+        let fc = FanController::new(2, 2000, [pid, ChannelConfig::default()], false);
+        let mut f = F { set: vec![] };
+        fc.set_idle(true);
+        fc.update(&mut f, 30.0, 30.0);
+        assert_eq!(fc.speed_perc(1), fc.speed_perc(0));
+        assert_eq!(fc.speed_perc(0), 0);
     }
 }

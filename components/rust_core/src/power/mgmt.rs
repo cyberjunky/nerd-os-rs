@@ -295,8 +295,9 @@ impl Env for Board {
     fn temperature(&mut self, i: c_int) -> f32 {
         sys::bapi_temperature(i)
     }
-    fn fan_update(&mut self, chip_temp_max: f32, vr_temp: f32) {
+    fn fan_update(&mut self, chip_temp_max: f32, vr_temp: f32, idle: bool) {
         if let Some(f) = FANS.get() {
+            f.set_idle(idle);
             f.update(&mut BoardFans, chip_temp_max, vr_temp);
         }
     }
