@@ -398,8 +398,7 @@ mod tests {
                 &format!(r#"{{"id":null,"method":"mining.set_difficulty","params":[{d}]}}"#),
                 0,
             );
-            t.line(1, &NOTIFY.replace('
-', ""), 0);
+            t.line(1, &NOTIFY.replace('\n', ""), 0);
             assert_eq!(job(1).unwrap().0, 1, "difficulty {d}");
         }
         t.line(
@@ -407,8 +406,7 @@ mod tests {
             r#"{"id":null,"method":"mining.set_difficulty","params":[1024]}"#,
             0,
         );
-        t.line(1, &NOTIFY.replace('
-', ""), 0);
+        t.line(1, &NOTIFY.replace('\n', ""), 0);
         assert_eq!(job(1).unwrap().0, 1024);
     }
 
